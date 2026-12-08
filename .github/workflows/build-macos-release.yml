@@ -1,0 +1,262 @@
+name: Build macOS 3.5.0 DMG and ZIP
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: macOS ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 06f28b40b001b87374eeae9b59e47422d6a9ca66
+      - name: Confirm native runner architecture
+        shell: bash
+        run: test "$(uname -m)" = '${{ matrix.arch }}'
+      - name: Install Qt (same version as upstream macOS build)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.11.0'
+          host: mac
+          target: desktop
+          arch: clang_64
+          archives: qtbase qtdeclarative qtsvg qttools qttranslations
+          cache: true
+      - name: Prepare packaging scripts
+        shell: bash
+        run: |
+          mkdir -p .macos-build-support
+          cat > .macos-build-support/build-release.sh <<'REDPANDA_BUILD_SCRIPT'
+          #!/bin/bash
+          # Build actual macOS binaries from the local 3.5.0 source tree.
+          set -euo pipefail
+          
+          die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+          usage() {
+            printf '%s\n' 'Usage: bash build-release.sh --qt-dir DIR [--source-dir DIR] [--arch arm64|x86_64|both] [--output DIR]'
+          }
+          QT_DIR="${QT_ROOT_DIR:-}"
+          ARCH="both"
+          OUTPUT_DIR=""
+          SOURCE_DIR=""
+          while [[ $# -gt 0 ]]; do
+            case "$1" in
+              --qt-dir) [[ $# -ge 2 ]] || die '--qt-dir requires a directory'; QT_DIR="$2"; shift 2 ;;
+              --arch) [[ $# -ge 2 ]] || die '--arch requires a value'; ARCH="$2"; shift 2 ;;
+              --output) [[ $# -ge 2 ]] || die '--output requires a directory'; OUTPUT_DIR="$2"; shift 2 ;;
+              --source-dir) [[ $# -ge 2 ]] || die '--source-dir requires a directory'; SOURCE_DIR="$2"; shift 2 ;;
+              -h|--help) usage; exit 0 ;;
+              *) die "Unknown argument: $1" ;;
+            esac
+          done
+          case "${OSTYPE:-}" in darwin*) ;; *) die 'Run this script on macOS with Xcode and Qt installed. No packages were created.' ;; esac
+          SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
+          SOURCE_DIR="$(cd "${SOURCE_DIR:-$SCRIPT_DIR/../..}" && pwd -P)"
+          OUTPUT_DIR="${OUTPUT_DIR:-$(dirname "$SOURCE_DIR")}"
+          case "$ARCH" in arm64|x86_64) ARCHES=("$ARCH") ;; both) ARCHES=(arm64 x86_64) ;; *) die 'Invalid architecture' ;; esac
+          for tool in cmake python3 git xcrun codesign hdiutil ditto shasum; do
+            command -v "$tool" >/dev/null || die "Missing tool: $tool"
+          done
+          xcrun --find clang >/dev/null
+          xcrun --show-sdk-path >/dev/null
+          [[ -n "$QT_DIR" && -x "$QT_DIR/bin/macdeployqt" && -x "$QT_DIR/bin/qmake" ]] || die 'Specify the Qt macOS directory using --qt-dir.'
+          QT_DIR="$(cd "$QT_DIR" && pwd -P)"
+          QT_VERSION="$("$QT_DIR/bin/qmake" -query QT_VERSION)"
+          python3 - "$SOURCE_DIR/version.json" "$QT_VERSION" <<'PY'
+          import json, sys
+          v = json.load(open(sys.argv[1]))
+          if (v['major'], v['minor'], v['patch'], v['preRelease']) != (3, 5, 0, ''):
+              sys.exit('Expected unmodified stable 3.5.0 version.json')
+          if tuple(map(int, sys.argv[2].split('.'))) < (6, 11, 0):
+              sys.exit('This packaging configuration uses Qt 6.11.0 or newer, as in the source macOS build instructions.')
+          PY
+          mkdir -p "$OUTPUT_DIR"
+          OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd -P)"
+          export PATH="$QT_DIR/bin:$PATH"
+          JOBS="${BUILD_JOBS:-$(sysctl -n hw.logicalcpu)}"
+          
+          for TARGET_ARCH in "${ARCHES[@]}"; do
+            STEM="RedPanda-CPP-3.5.0-macos-$TARGET_ARCH"
+            for suffix in dmg zip SHA256SUMS.txt; do
+              [[ ! -e "$OUTPUT_DIR/$STEM.$suffix" ]] || die "Output exists: $OUTPUT_DIR/$STEM.$suffix (use a new output directory)"
+            done
+            # A fresh directory avoids stale binaries and never deletes existing user files.
+            WORK="$(mktemp -d "${TMPDIR:-/tmp}/redpanda-3.5.0-$TARGET_ARCH.XXXXXX")"
+            STAGE="$WORK/stage"
+            APP="$STAGE/RedPandaIDE.app"
+            printf '\nBuilding %s; working directory: %s\n' "$STEM" "$WORK"
+            cmake -S "$SOURCE_DIR" -B "$WORK/build" \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_PREFIX_PATH="$QT_DIR" \
+              -DQT_DIR="$QT_DIR/lib/cmake/Qt6" \
+              -DCMAKE_OSX_ARCHITECTURES="$TARGET_ARCH" \
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+              -DCMAKE_INSTALL_PREFIX="$STAGE" \
+              -DFILESYSTEM_LAYOUT=bundle -DVCS=ON
+            cmake --build "$WORK/build" --parallel "$JOBS"
+            cmake --install "$WORK/build"
+            [[ -x "$APP/Contents/MacOS/RedPandaIDE" ]] || die 'Missing compiled IDE'
+            [[ -x "$APP/Contents/MacOS/consolepauser" ]] || die 'Missing consolepauser'
+          
+            # Use the same AStyle release as packages/_common/config.sh.
+            git clone --depth 1 --branch 3.6.13 https://gitlab.com/saalen/astyle "$WORK/astyle-source"
+            cmake -S "$WORK/astyle-source" -B "$WORK/astyle-build" \
+              -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="$TARGET_ARCH" \
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DCMAKE_INSTALL_PREFIX="$WORK/astyle-install"
+            cmake --build "$WORK/astyle-build" --parallel "$JOBS"
+            cmake --install "$WORK/astyle-build"
+            [[ -x "$WORK/astyle-install/bin/astyle" ]] || die 'AStyle build did not install bin/astyle'
+            ditto "$WORK/astyle-install/bin/astyle" "$APP/Contents/MacOS/astyle"
+            ditto "$WORK/astyle-source" "$APP/Contents/Resources/astyle-source"
+            # Upstream currently installs templates only for Linux/Windows; macOS uses the POSIX templates.
+            ditto "$SOURCE_DIR/platform/linux/templates" "$APP/Contents/Resources/templates"
+            if [[ -d "$QT_DIR/licenses" ]]; then
+              ditto "$QT_DIR/licenses" "$APP/Contents/Resources/doc/Qt-licenses"
+            fi
+            python3 - "$APP/Contents/Info.plist" "$TARGET_ARCH" "$QT_VERSION" <<'PY'
+          import plistlib, sys
+          p = sys.argv[1]
+          with open(p, 'rb') as f:
+              d = plistlib.load(f)
+          d.update(CFBundleShortVersionString='3.5.0', CFBundleVersion='3.5.0',
+                   CFBundleIdentifier='net.royqh.redpanda-cpp',
+                   CFBundleName='RedPanda C++', CFBundleDisplayName='RedPanda C++ 3.5.0',
+                   CFBundleIconFile='RedPandaIDE.icns', LSMinimumSystemVersion='13.0',
+                   RedPandaTargetArchitecture=sys.argv[2], RedPandaQtVersion=sys.argv[3])
+          with open(p, 'wb') as f:
+              plistlib.dump(d, f)
+          PY
+            printf '%s\n' \
+              'RedPanda C++ 3.5.0 — unofficial local source build' \
+              "Architecture: $TARGET_ARCH; Qt: $QT_VERSION; minimum macOS: 13.0" \
+              'Compiler/debugger not bundled. Install Xcode Command Line Tools to compile C/C++.' \
+              'Ad-hoc signed; no Apple Developer ID or notarization.' \
+              'Source: https://github.com/royqh1979/RedPanda-CPP (provided 3.5.0 source tree).' \
+              > "$STAGE/README.txt"
+            # Complete application, translations and helpers before signing and archiving.
+            "$QT_DIR/bin/macdeployqt" "$APP" -always-overwrite -verbose=2 \
+              "-executable=$APP/Contents/MacOS/consolepauser" \
+              "-executable=$APP/Contents/MacOS/astyle" \
+              "-executable=$APP/Contents/MacOS/redpanda-git-askpass" -codesign=-
+            codesign --force --deep --sign - "$APP"
+            codesign --verify --deep --strict --verbose=2 "$APP"
+            python3 "$SCRIPT_DIR/verify-release.py" "$APP" "$TARGET_ARCH" \
+              > "$WORK/verification.txt"
+            cat "$WORK/verification.txt"
+            ditto "$WORK/verification.txt" "$STAGE/verification.txt"
+            ln -s /Applications "$STAGE/Applications"
+            ditto -c -k --sequesterRsrc --keepParent "$APP" "$WORK/$STEM.zip"
+            hdiutil create -volname "RedPanda C++ 3.5.0 ($TARGET_ARCH)" \
+              -srcfolder "$STAGE" -format UDZO -fs HFS+ "$WORK/$STEM.dmg"
+            hdiutil verify "$WORK/$STEM.dmg"
+            # Re-extract ZIP and verify signatures/dependencies rather than just archive existence.
+            ditto -x -k "$WORK/$STEM.zip" "$WORK/zip-check"
+            python3 "$SCRIPT_DIR/verify-release.py" \
+              "$WORK/zip-check/RedPandaIDE.app" "$TARGET_ARCH"
+            mv "$WORK/$STEM.zip" "$OUTPUT_DIR/$STEM.zip"
+            mv "$WORK/$STEM.dmg" "$OUTPUT_DIR/$STEM.dmg"
+            (cd "$OUTPUT_DIR" && shasum -a 256 "$STEM.dmg" "$STEM.zip" > "$STEM.SHA256SUMS.txt")
+            printf 'Completed: %s/%s.{dmg,zip}\n' "$OUTPUT_DIR" "$STEM"
+          done
+          REDPANDA_BUILD_SCRIPT
+          cat > .macos-build-support/verify-release.py <<'REDPANDA_VERIFY_SCRIPT'
+          #!/usr/bin/env python3
+          """Validate a real macOS bundle. Requires macOS; does not claim GUI testing."""
+          import os
+          from pathlib import Path
+          import plistlib
+          import re
+          import subprocess
+          import sys
+          
+          
+          def run(*args):
+              return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT).strip()
+          
+          
+          def verify(app, arch):
+              app = Path(app).resolve()
+              with (app / 'Contents/Info.plist').open('rb') as f:
+                  info = plistlib.load(f)
+              if info.get('CFBundleShortVersionString') != '3.5.0':
+                  raise RuntimeError('Bundle version is not 3.5.0')
+              for name in ('RedPandaIDE', 'consolepauser', 'astyle', 'redpanda-git-askpass'):
+                  path = app / 'Contents/MacOS' / name
+                  if not os.access(path, os.X_OK):
+                      raise RuntimeError(f'Missing executable: {path}')
+                  if run('lipo', '-archs', str(path)).split() != [arch]:
+                      raise RuntimeError(f'Wrong architecture: {path}')
+              if not (app / 'Contents/PlugIns/platforms/libqcocoa.dylib').is_file():
+                  raise RuntimeError('Missing Cocoa platform plugin')
+              if not (app / 'Contents/Resources/templates').is_dir():
+                  raise RuntimeError('Missing POSIX project templates')
+              binaries = []
+              for path in app.rglob('*'):
+                  if path.is_symlink() or not path.is_file():
+                      continue
+                  with path.open('rb') as f:
+                      magic = f.read(4)
+                  if magic in (b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe',
+                               b'\xfe\xed\xfa\xcf', b'\xfe\xed\xfa\xce',
+                               b'\xca\xfe\xba\xbe', b'\xbe\xba\xfe\xca',
+                               b'\xca\xfe\xba\xbf', b'\xbf\xba\xfe\xca'):
+                      binaries.append(path)
+              for path in binaries:
+                  if arch not in run('lipo', '-archs', str(path)).split():
+                      raise RuntimeError(f'Dependency lacks {arch}: {path}')
+                  # Inspect target slice only. Qt frameworks may retain both architecture slices.
+                  dependencies = run('otool', '-arch', arch, '-L', str(path))
+                  for line in dependencies.splitlines()[1:]:
+                      match = re.match(r'\s+(.+?) \(compatibility version', line)
+                      if match:
+                          dep = match.group(1)
+                          if dep.startswith('/') and not dep.startswith(('/System/Library/', '/usr/lib/')):
+                              raise RuntimeError(f'External dependency: {path}: {dep}')
+                  commands = run('otool', '-arch', arch, '-l', str(path))
+                  for match in re.finditer(r'cmd LC_RPATH\n\s+cmdsize \d+\n\s+path (.+?) \(offset', commands):
+                      rpath = match.group(1)
+                      if rpath.startswith('/') and not rpath.startswith(('/System/Library/', '/usr/lib/')):
+                          raise RuntimeError(f'External runtime search path: {path}: {rpath}')
+              run('codesign', '--verify', '--deep', '--strict', str(app))
+              print(f'PASS: version=3.5.0 target={arch}; {len(binaries)} Mach-O files checked')
+              print('PASS: helpers, Cocoa plugin, templates, dependencies and ad-hoc signature')
+              print('GUI launch, C++ compilation and debugging still require manual testing on a Mac.')
+          
+          
+          if __name__ == '__main__':
+              if sys.platform != 'darwin':
+                  sys.exit('Bundle verification requires macOS; no verification was performed.')
+              if len(sys.argv) != 3 or sys.argv[2] not in ('arm64', 'x86_64'):
+                  sys.exit('Usage: verify-release.py RedPandaIDE.app arm64|x86_64')
+              verify(*sys.argv[1:])
+          REDPANDA_VERIFY_SCRIPT
+      - name: Build, deploy, sign and verify packages
+        shell: bash
+        env:
+          BUILD_JOBS: '3'
+        run: |
+          bash .macos-build-support/build-release.sh \
+            --source-dir "$GITHUB_WORKSPACE" \
+            --qt-dir "$QT_ROOT_DIR" \
+            --arch '${{ matrix.arch }}' \
+            --output "$GITHUB_WORKSPACE/dist-macos"
+      - name: Upload DMG, application ZIP and checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: RedPanda-CPP-3.5.0-macos-${{ matrix.arch }}
+          path: dist-macos/*
+          if-no-files-found: error
+          retention-days: 30
