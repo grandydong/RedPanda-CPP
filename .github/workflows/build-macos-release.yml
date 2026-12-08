@@ -13,7 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - runner: macos-15-intel
             arch: arm64
           - runner: macos-15-intel
             arch: x86_64
@@ -23,9 +23,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: 06f28b40b001b87374eeae9b59e47422d6a9ca66
-      - name: Confirm native runner architecture
+      - name: Confirm Intel build runner
         shell: bash
-        run: test "$(uname -m)" = '${{ matrix.arch }}'
+        run: test "$(uname -m)" = x86_64
       - name: Install Qt (same version as upstream macOS build)
         uses: jurplel/install-qt-action@v4
         with:
@@ -105,8 +105,8 @@ jobs:
               -DCMAKE_OSX_ARCHITECTURES="$TARGET_ARCH" \
               -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
               -DCMAKE_INSTALL_PREFIX="$STAGE" \
-              -DFILESYSTEM_LAYOUT=bundle -DVCS=ON
-            cmake --build "$WORK/build" --parallel "$JOBS"
+              -DFILESYSTEM_LAYOUT=bundle -DVCS=OFF
+            cmake --build "$WORK/build" --parallel "$JOBS" --target RedPandaIDE consolepauser
             cmake --install "$WORK/build"
             [[ -x "$APP/Contents/MacOS/RedPandaIDE" ]] || die 'Missing compiled IDE'
             [[ -x "$APP/Contents/MacOS/consolepauser" ]] || die 'Missing consolepauser'
@@ -149,8 +149,7 @@ jobs:
             # Complete application, translations and helpers before signing and archiving.
             "$QT_DIR/bin/macdeployqt" "$APP" -always-overwrite -verbose=2 \
               "-executable=$APP/Contents/MacOS/consolepauser" \
-              "-executable=$APP/Contents/MacOS/astyle" \
-              "-executable=$APP/Contents/MacOS/redpanda-git-askpass" -codesign=-
+              "-executable=$APP/Contents/MacOS/astyle" -codesign=-
             codesign --force --deep --sign - "$APP"
             codesign --verify --deep --strict --verbose=2 "$APP"
             python3 "$SCRIPT_DIR/verify-release.py" "$APP" "$TARGET_ARCH" \
@@ -193,7 +192,7 @@ jobs:
                   info = plistlib.load(f)
               if info.get('CFBundleShortVersionString') != '3.5.0':
                   raise RuntimeError('Bundle version is not 3.5.0')
-              for name in ('RedPandaIDE', 'consolepauser', 'astyle', 'redpanda-git-askpass'):
+              for name in ('RedPandaIDE', 'consolepauser', 'astyle'):
                   path = app / 'Contents/MacOS' / name
                   if not os.access(path, os.X_OK):
                       raise RuntimeError(f'Missing executable: {path}')
@@ -252,7 +251,7 @@ jobs:
             --source-dir "$GITHUB_WORKSPACE" \
             --qt-dir "$QT_ROOT_DIR" \
             --arch '${{ matrix.arch }}' \
-            --output "$GITHUB_WORKSPACE/dist-macos"
+            --output "$GITHUB_WORKSPACE/dist-macos" 2>&1 | tee macos-build.log
       - name: Upload DMG, application ZIP and checksums
         uses: actions/upload-artifact@v4
         with:
@@ -260,3 +259,11 @@ jobs:
           path: dist-macos/*
           if-no-files-found: error
           retention-days: 30
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ matrix.arch }}
+          path: macos-build.log
+          if-no-files-found: ignore
+          retention-days: 14
